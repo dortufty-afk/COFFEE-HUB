@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from sqlalchemy import text as sql_text, inspect
 try:
-    from .database import build_engine, statement, columns, insert_record
+    from backend.database import build_engine, statement, columns, insert_record
 except ImportError:
     from database import build_engine, statement, columns, insert_record
 
@@ -23,7 +23,7 @@ if os.getenv('VERCEL') and not database_url.startswith(('postgres://','postgresq
 engine=build_engine(database_url)
 HOSTED=engine.dialect.name=='postgresql'
 if HOSTED:
-    from .cloud_seed import initialize_cloud
+    from backend.cloud_seed import initialize_cloud
     initialize_cloud(engine)
 def text(sql):return statement(sql,HOSTED)
 app = FastAPI(title='Sozidatel Coffee Hub', version='0.1.0')
