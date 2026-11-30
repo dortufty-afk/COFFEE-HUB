@@ -283,6 +283,7 @@ class StockDocument(StrictModel):
 def post_stock(body: StockDocument,x_token: str = Header(default='')):
     u=user(x_token)
     if u['role'] not in ['admin','barista']: raise HTTPException(403,'Нет права складских операций')
+    if HOSTED: raise HTTPException(409,'Приход и списания оформляются только по ингредиентам в разделе «Склад»')
     if len(body.reference.strip())<3: raise HTTPException(422,'Укажите поставщика и номер накладной или причину списания')
     ids=[line.product_id for line in body.lines]
     if len(ids)!=len(set(ids)): raise HTTPException(422,'Объедините повторяющиеся товары в одну строку')
@@ -728,6 +729,7 @@ def ingredient_documents(x_token: str = Header(default='')):
             documents.append(dict(id=r['id'],kind='writeoff',name=r['name'],quantity=r['quantity'],unit=r['unit'],cost=r['cost'],reason=p['reason']+(' · '+p['comment'] if p['comment'] else ''),author=r['login'],created=r['created']))
         for r in c.execute(text('SELECT s.*,u.login FROM source_data_imports s JOIN users u ON u.id=s.actor_id WHERE source_key LIKE :k'),dict(k='opening:%')).mappings():
             p=json.loads(r['payload'])
+            if p.get('kind')!='opening':continue
             documents.append(dict(id=r['source_key'],kind='opening',name=p['name'],quantity=p['quantity'],unit=p['unit'],cost=0,reason='Начальный остаток Quick Resto на 29.11.2026',author=r['login'],created=r['created']))
         return sorted(documents,key=lambda d:(d['created'],str(d['id'])),reverse=True)[:500]
 
@@ -752,3 +754,9 @@ def approve_product(pid: int,body: MenuApproval,x_token: str = Header(default=''
         c.execute(text('UPDATE products SET approved=:a WHERE id=:p'),dict(a=int(body.approved),p=pid))
         audit(c,u['id'],f'Допуск товара {pid} к продаже: {bool(p["approved"])} -> {body.approved}')
     return {'ok':True}
+
+@app.get('/api/ingredients/movements')
+def ingredient_movements(x_token: str = Header(default='')):
+    user(x_token)
+    with engine.connect() as c:
+        return list(c.execute(text('SELECT m.id,i.name,i.unit,COALESCE(m.quantity_exact,CAST(m.quantity AS TEXT)) AS quantity,m.sale_id,m.recipe_id,m.created FROM ingredient_movements m JOIN ingredients i ON i.id=m.ingredient_id WHERE CAST(COALESCE(m.quantity_exact,CAST(m.quantity AS TEXT)) AS NUMERIC)<>0 ORDER BY m.id DESC LIMIT 500')).mappings())

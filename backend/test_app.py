@@ -486,3 +486,38 @@ def test_imported_menu_cashier_payment_readiness():
     assert len(client.get('/api/sales?current_shift=true',headers=staff).json())==2
     with engine.connect() as c:
         assert c.execute(text('SELECT stock_exact FROM ingredients WHERE id=:i'),dict(i=iid)).scalar()=='4'
+
+def test_ingredient_only_warehouse_ledger(monkeypatch):
+    from app import engine
+    from sqlalchemy import text
+    import app as module
+    import json
+    admin={'X-Token':client.post('/api/login',json={'login':'testadmin','password':'test-password-123'}).json()['token']}
+    iid=client.post('/api/ingredients',headers=admin,json={'name':'Warehouse '+uuid.uuid4().hex,'unit':'г','stock':0,'cost_per_unit':0}).json()['id']
+    assert client.post('/api/ingredients/receipts',headers=admin,json={'request_key':str(uuid.uuid4()),'ingredient_id':iid,'quantity':'50','unit':'г','total_cost':5000,'reference':'QA warehouse receipt'}).status_code==200
+    assert client.post('/api/ingredients/writeoffs',headers=admin,json={'request_key':str(uuid.uuid4()),'ingredient_id':iid,'quantity':'3','unit':'г','reason':'Брак','comment':''}).status_code==200
+    pid=client.post('/api/products',headers=admin,json={'name':'Warehouse drink '+uuid.uuid4().hex,'category':'QA','price':10000}).json()['id']
+    client.post(f'/api/products/{pid}/recipes',headers=admin,json={'lines':[{'ingredient_id':iid,'quantity':'7'}]})
+    client.post(f'/api/products/{pid}/approval',headers=admin,json={'approved':True})
+    account={'login':'warehouse-'+uuid.uuid4().hex[:7],'password':'warehouse-test-password','role':'barista'}
+    client.post('/api/users',headers=admin,json=account)
+    staff={'X-Token':client.post('/api/login',json=account).json()['token']}
+    client.post('/api/shift',headers=staff,json={'amount':0})
+    sale=client.post('/api/sales',headers=staff,json={'request_key':str(uuid.uuid4()),'method':'cash','lines':[{'product_id':pid,'quantity':1}]})
+    assert sale.status_code==200
+    ingredient=next(i for i in client.get('/api/ingredients',headers=staff).json() if i['id']==iid)
+    assert ingredient['stock']=='40'
+    movements=[m for m in client.get('/api/ingredients/movements',headers=staff).json() if m['name']==ingredient['name']]
+    assert [m['quantity'] for m in movements]==['-7','-3','50']
+    assert movements[0]['sale_id']==sale.json()['id']
+    assert client.get('/api/ingredients/movements').status_code==401
+    actor=client.get('/api/me',headers=admin).json()['id']
+    with engine.begin() as c:
+        for kind in ['opening','opening_product']:
+            payload={'name':'Source '+kind,'quantity':'2','unit':'шт','kind':kind}
+            c.execute(text('INSERT INTO source_data_imports(source_key,actor_id,created,payload) VALUES (:k,:a,:d,:p)'),dict(k='opening:test:'+uuid.uuid4().hex,a=actor,d='2026-11-29T00:00:00',p=json.dumps(payload)))
+    docs=client.get('/api/ingredients/documents',headers=staff).json()
+    assert any(d['name']=='Source opening' for d in docs)
+    assert not any(d['name']=='Source opening_product' for d in docs)
+    monkeypatch.setattr(module,'HOSTED',True)
+    assert client.post('/api/stock/documents',headers=staff,json={'request_key':str(uuid.uuid4()),'kind':'receipt','reference':'QA blocked menu stock','lines':[{'product_id':pid,'quantity':1,'unit_cost':1}]}).status_code==409
