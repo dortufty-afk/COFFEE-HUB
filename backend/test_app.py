@@ -510,6 +510,9 @@ def test_ingredient_only_warehouse_ledger(monkeypatch):
     movements=[m for m in client.get('/api/ingredients/movements',headers=staff).json() if m['name']==ingredient['name']]
     assert [m['quantity'] for m in movements]==['-7','-3','50']
     assert movements[0]['sale_id']==sale.json()['id']
+    details=client.get('/api/sales/'+str(sale.json()['id'])+'/details',headers=staff).json()
+    assert [(m['name'],m['quantity'],m['unit']) for m in details['ingredient_movements']]==[(ingredient['name'],'-7','г')]
+    assert client.get('/api/sales/'+str(sale.json()['id'])+'/details').status_code==401
     assert client.get('/api/ingredients/movements').status_code==401
     actor=client.get('/api/me',headers=admin).json()['id']
     with engine.begin() as c:

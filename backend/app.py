@@ -462,7 +462,8 @@ def sale_details(sid: int,x_token: str = Header(default='')):
         lines=list(c.execute(text('SELECT l.*,p.name FROM sale_lines l JOIN products p ON p.id=l.product_id WHERE sale_id=:s'),dict(s=sid)).mappings())
         returns=list(c.execute(text('SELECT id,total,reason,created FROM returns WHERE sale_id=:s ORDER BY id'),dict(s=sid)).mappings())
         payments=list(c.execute(text('SELECT method,amount FROM sale_payments WHERE sale_id=:s'),dict(s=sid)).mappings())
-        return dict(sale=dict(sale),lines=[dict(l) for l in lines],returns=[dict(r) for r in returns],payments=[dict(p) for p in payments],fiscal_status='ДЕМО — НЕФИСКАЛЬНЫЙ ДОКУМЕНТ')
+        movements=list(c.execute(text('SELECT i.name,i.unit,COALESCE(m.quantity_exact,CAST(m.quantity AS TEXT)) AS quantity,m.recipe_id FROM ingredient_movements m JOIN ingredients i ON i.id=m.ingredient_id WHERE m.sale_id=:s ORDER BY m.id'),dict(s=sid)).mappings())
+        return dict(sale=dict(sale),ingredient_movements=[dict(m) for m in movements],lines=[dict(l) for l in lines],returns=[dict(r) for r in returns],payments=[dict(p) for p in payments],fiscal_status='ДЕМО — НЕФИСКАЛЬНЫЙ ДОКУМЕНТ')
 
 import json, sqlite3
 class Draft(StrictModel):
