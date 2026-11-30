@@ -95,7 +95,7 @@ def products(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c:
         reason='Не опубликована техкарта. Администратору нужно проверить состав в разделе «Техкарты».'
-        return list(c.execute(text("SELECT p.*,CASE WHEN ic.product_id IS NOT NULL AND r.product_id IS NULL AND m.product_id IS NULL THEN :reason ELSE '' END AS sale_block_reason FROM products p LEFT JOIN (SELECT DISTINCT product_id FROM imported_catalog WHERE kind='dish') ic ON ic.product_id=p.id LEFT JOIN (SELECT DISTINCT product_id FROM recipes) r ON r.product_id=p.id LEFT JOIN product_inventory_modes m ON m.product_id=p.id AND m.mode='piece' ORDER BY p.id"),dict(reason=reason)).mappings())
+        return list(c.execute(text("SELECT p.*,CASE WHEN r.product_id IS NOT NULL THEN 1 ELSE 0 END AS has_recipe,CASE WHEN ic.product_id IS NOT NULL AND r.product_id IS NULL AND m.product_id IS NULL THEN :reason ELSE '' END AS sale_block_reason FROM products p LEFT JOIN (SELECT DISTINCT product_id FROM imported_catalog WHERE kind='dish') ic ON ic.product_id=p.id LEFT JOIN (SELECT DISTINCT product_id FROM recipes) r ON r.product_id=p.id LEFT JOIN product_inventory_modes m ON m.product_id=p.id AND m.mode='piece' ORDER BY p.id"),dict(reason=reason)).mappings())
 
 @app.get('/api/shift')
 def shift(x_token: str = Header(default='')):
