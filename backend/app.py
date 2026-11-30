@@ -95,7 +95,15 @@ def products(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c:
         reason='Не опубликована техкарта. Администратору нужно проверить состав в разделе «Техкарты».'
-        return list(c.execute(text("SELECT p.*,CASE WHEN r.product_id IS NOT NULL THEN 1 ELSE 0 END AS has_recipe,CASE WHEN ic.product_id IS NOT NULL AND r.product_id IS NULL AND m.product_id IS NULL THEN :reason ELSE '' END AS sale_block_reason FROM products p LEFT JOIN (SELECT DISTINCT product_id FROM imported_catalog WHERE kind='dish') ic ON ic.product_id=p.id LEFT JOIN (SELECT DISTINCT product_id FROM recipes) r ON r.product_id=p.id LEFT JOIN product_inventory_modes m ON m.product_id=p.id AND m.mode='piece' ORDER BY p.id"),dict(reason=reason)).mappings())
+        rows=list(c.execute(text("SELECT p.*,CASE WHEN r.product_id IS NOT NULL THEN 1 ELSE 0 END AS has_recipe,CASE WHEN ic.product_id IS NOT NULL AND r.product_id IS NULL AND m.product_id IS NULL THEN :reason ELSE '' END AS sale_block_reason FROM products p LEFT JOIN (SELECT DISTINCT product_id FROM imported_catalog WHERE kind='dish') ic ON ic.product_id=p.id LEFT JOIN (SELECT DISTINCT product_id FROM recipes) r ON r.product_id=p.id LEFT JOIN product_inventory_modes m ON m.product_id=p.id AND m.mode='piece' ORDER BY p.id"),dict(reason=reason)).mappings())
+        settings=menu_settings(c)
+        result=[]
+        for row in rows:
+            item=dict(row);item['menu_approved']=item['approved'];item['archived']=item['id'] in settings['archived'];item['group_hidden']=item['category'] in settings['hidden_groups']
+            item['approved']=int(bool(item['approved']) and not item['archived'] and not item['group_hidden'])
+            result.append(item)
+        return result
+
 
 @app.get('/api/shift')
 def shift(x_token: str = Header(default='')):
@@ -134,10 +142,12 @@ def sell(body: Sale,x_token: str = Header(default='')):
         if not shift: raise HTTPException(409,'Сначала откройте смену')
         quantities={}
         for line in body.lines: quantities[line.product_id]=quantities.get(line.product_id,0)+line.quantity
+        settings=menu_settings(c)
         rows=[]; total=0
         for pid,qty in quantities.items():
             p=c.execute(text('SELECT * FROM products WHERE id=:p'),dict(p=pid)).mappings().first()
             if not p: raise HTTPException(409,'Товар не найден')
+            if pid in settings['archived'] or p['category'] in settings['hidden_groups']: raise HTTPException(409,'Позиция или группа скрыта из меню')
             imported=c.execute(text("SELECT external_id FROM imported_catalog WHERE kind='dish' AND product_id=:p"),dict(p=pid)).first()
             if imported and not recipe_for(c,pid) and not piece_inventory(c,pid): raise HTTPException(409,p['name']+': не опубликована техкарта. Администратору нужно проверить состав в разделе «Техкарты». Продажа не проведена.')
             if not recipe_for(c,pid) and p['stock']<qty: raise HTTPException(409,'Товар отсутствует или недостаточно остатка')
@@ -761,3 +771,63 @@ def ingredient_movements(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c:
         return list(c.execute(text('SELECT m.id,i.name,i.unit,COALESCE(m.quantity_exact,CAST(m.quantity AS TEXT)) AS quantity,m.sale_id,m.recipe_id,m.created FROM ingredient_movements m JOIN ingredients i ON i.id=m.ingredient_id WHERE CAST(COALESCE(m.quantity_exact,CAST(m.quantity AS TEXT)) AS NUMERIC)<>0 ORDER BY m.id DESC LIMIT 500')).mappings())
+
+
+# Menu visibility is versioned in the existing metadata journal; no schema migration.
+def menu_settings(c):
+    payload=c.execute(text("SELECT payload FROM source_data_imports WHERE source_key='menu:settings' ORDER BY created DESC" )).scalar()
+    return json.loads(payload) if payload else {'groups':[], 'hidden_groups':[], 'archived':[]}
+
+class MenuManagement(StrictModel):
+    request_key: str = Field(min_length=16,max_length=100)
+    action: Literal['group_save','group_visibility','archive','restore']
+    group: str = Field(default='',max_length=100)
+    name: str = Field(default='',max_length=100)
+    hidden: bool = False
+    product_id: int = Field(default=0,ge=0)
+
+@app.get('/api/menu/groups')
+def menu_groups(x_token: str = Header(default='')):
+    u=user(x_token)
+    if u['role']!='admin': raise HTTPException(403,'Требуются права администратора')
+    with engine.connect() as c:
+        settings=menu_settings(c)
+        counts=dict(c.execute(text('SELECT category,COUNT(*) FROM products GROUP BY category')).all())
+        return [dict(name=n,hidden=n in settings['hidden_groups'],count=counts.get(n,0)) for n in sorted(set(settings['groups'])|set(counts))]
+
+@app.post('/api/menu/manage')
+def manage_menu(body: MenuManagement,x_token: str = Header(default='')):
+    u=user(x_token)
+    if u['role']!='admin': raise HTTPException(403,'Требуются права администратора')
+    payload=body.model_dump_json();key='menu:request:'+body.request_key
+    with engine.begin() as c:
+        c.execute(text('UPDATE products SET stock=stock WHERE id=1'))
+        old=c.execute(text('SELECT payload,actor_id FROM source_data_imports WHERE source_key=:k'),dict(k=key)).mappings().first()
+        if old:
+            if old['payload']!=payload or old['actor_id']!=u['id']: raise HTTPException(409,'Ключ уже использован для другой операции')
+            return {'ok':True}
+        settings=menu_settings(c)
+        groups=set(settings['groups'])|set(c.execute(text('SELECT DISTINCT category FROM products')).scalars())
+        group=body.group.strip();name=body.name.strip()
+        if body.action=='group_save':
+            if len(name)<2: raise HTTPException(422,'Название группы должно содержать минимум 2 символа')
+            if group and group not in groups: raise HTTPException(404,'Группа не найдена')
+            if any(n.casefold()==name.casefold() and n!=group for n in groups): raise HTTPException(409,'Группа уже существует')
+            if group:
+                c.execute(text('UPDATE products SET category=:n WHERE category=:g'),dict(n=name,g=group))
+                groups.discard(group)
+                settings['hidden_groups']=[name if n==group else n for n in settings['hidden_groups']]
+            groups.add(name);settings['groups']=sorted(groups)
+        elif body.action=='group_visibility':
+            if group not in groups: raise HTTPException(404,'Группа не найдена')
+            hidden=set(settings['hidden_groups']);hidden.add(group) if body.hidden else hidden.discard(group);settings['hidden_groups']=sorted(hidden)
+        else:
+            if not c.execute(text('SELECT id FROM products WHERE id=:p'),dict(p=body.product_id)).first(): raise HTTPException(404,'Позиция не найдена')
+            archived=set(settings['archived']);archived.add(body.product_id) if body.action=='archive' else archived.discard(body.product_id);settings['archived']=sorted(archived)
+        encoded=json.dumps(settings,ensure_ascii=False)
+        if c.execute(text("SELECT source_key FROM source_data_imports WHERE source_key='menu:settings'")).first():
+            c.execute(text("UPDATE source_data_imports SET payload=:p,actor_id=:u,created=:d WHERE source_key='menu:settings'"),dict(p=encoded,u=u['id'],d=now()))
+        else:c.execute(text('INSERT INTO source_data_imports(source_key,payload,actor_id,created) VALUES (:k,:p,:u,:d)'),dict(k='menu:settings',p=encoded,u=u['id'],d=now()))
+        c.execute(text('INSERT INTO source_data_imports(source_key,payload,actor_id,created) VALUES (:k,:p,:u,:d)'),dict(k=key,p=payload,u=u['id'],d=now()))
+        audit(c,u['id'],'Управление меню: '+payload)
+    return {'ok':True}

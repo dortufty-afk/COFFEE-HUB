@@ -524,3 +524,42 @@ def test_ingredient_only_warehouse_ledger(monkeypatch):
     assert not any(d['name']=='Source opening_product' for d in docs)
     monkeypatch.setattr(module,'HOSTED',True)
     assert client.post('/api/stock/documents',headers=staff,json={'request_key':str(uuid.uuid4()),'kind':'receipt','reference':'QA blocked menu stock','lines':[{'product_id':pid,'quantity':1,'unit_cost':1}]}).status_code==409
+
+
+def test_admin_menu_groups_visibility_archive_and_retry():
+    admin={'X-Token':client.post('/api/login',json={'login':'testadmin','password':'test-password-123'}).json()['token']}
+    group='Group '+uuid.uuid4().hex[:7]
+    def manage(**values):
+        body={'request_key':str(uuid.uuid4()),**values}
+        response=client.post('/api/menu/manage',headers=admin,json=body)
+        assert response.status_code==200,response.text
+        assert client.post('/api/menu/manage',headers=admin,json=body).json()==response.json()
+        return body
+    manage(action='group_save',name=group)
+    pid=client.post('/api/products',headers=admin,json={'name':'Group drink '+uuid.uuid4().hex,'category':group,'price':12345}).json()['id']
+    client.post(f'/api/products/{pid}/approval',headers=admin,json={'approved':True})
+    account={'login':'groups-'+uuid.uuid4().hex[:7],'password':'group-test-password','role':'barista'}
+    client.post('/api/users',headers=admin,json=account)
+    staff={'X-Token':client.post('/api/login',json=account).json()['token']}
+    client.post('/api/shift',headers=staff,json={'amount':0})
+    manage(action='group_visibility',group=group,hidden=True)
+    product=next(p for p in client.get('/api/products',headers=staff).json() if p['id']==pid)
+    assert product['approved']==0 and product['menu_approved']==1 and product['group_hidden']
+    sale={'request_key':str(uuid.uuid4()),'method':'cash','lines':[{'product_id':pid,'quantity':1}]}
+    blocked=client.post('/api/sales',headers=staff,json=sale)
+    assert blocked.status_code==409 and 'скрыта' in blocked.json()['detail']
+    renamed=group+' renamed'
+    manage(action='group_save',group=group,name=renamed)
+    assert next(g for g in client.get('/api/menu/groups',headers=admin).json() if g['name']==renamed)['hidden']
+    manage(action='group_visibility',group=renamed,hidden=False)
+    assert next(p for p in client.get('/api/products',headers=staff).json() if p['id']==pid)['approved']==1
+    body=manage(action='archive',product_id=pid)
+    assert next(p for p in client.get('/api/products',headers=staff).json() if p['id']==pid)['archived']
+    assert client.post('/api/sales',headers=staff,json=sale).status_code==409
+    assert client.post('/api/menu/manage',headers=staff,json=body).status_code==403
+    body['action']='restore'
+    assert client.post('/api/menu/manage',headers=admin,json=body).status_code==409
+    manage(action='restore',product_id=pid)
+    assert next(p for p in client.get('/api/products',headers=staff).json() if p['id']==pid)['approved']==1
+    assert client.get('/api/menu/groups',headers=staff).status_code==403
+    assert client.post('/api/menu/manage',headers=admin,json={'request_key':str(uuid.uuid4()),'action':'group_save','name':renamed}).status_code==409

@@ -15,7 +15,7 @@ const enterSource=html.slice(html.indexOf('async function enter(){'),html.indexO
  for(const role of ['barista','admin','owner','sysadmin']){
   const ids=['auth','exit','navigation','workspace','stock','recipesPanel','operations','management','summaryPanel','staff','servicePanel','importsPanel','returnForm','backupButton'];
   const elements=Object.fromEntries(ids.map(id=>[id,{hidden:true}]));let shown='';const errors=[];
-  const c={currentRole:'',$:id=>elements[id],api:async()=>({role}),document:{body:{classList:{remove(){}}}},showPage:name=>{shown=name;elements[{pos:'workspace',reports:'summaryPanel',staff:'staff'}[name]].hidden=false},refresh:async()=>{},drawMenuList(){},loadStock:async()=>{throw Error('warehouse unavailable')},loadRecipes:async()=>{},loadDrafts:async()=>{},loadStaff:async()=>{},error:e=>errors.push(e.message)};
+  const c={currentRole:'',$:id=>elements[id],api:async()=>({role}),document:{body:{classList:{remove(){}}}},showPage:name=>{shown=name;elements[{pos:'workspace',reports:'summaryPanel',staff:'staff'}[name]].hidden=false},refresh:async()=>{},drawMenuList(){},loadStock:async()=>{throw Error('warehouse unavailable')},loadRecipes:async()=>{},loadDrafts:async()=>{},loadStaff:async()=>{},loadMenuGroups:async()=>{},error:e=>errors.push(e.message)};
   vm.createContext(c);vm.runInContext(enterSource,c);await c.enter();
   assert.strictEqual(shown,role==='owner'?'reports':role==='sysadmin'?'staff':'pos');
   assert.strictEqual(elements.stock.hidden,true);assert.strictEqual(elements.recipesPanel.hidden,true);assert.strictEqual(elements.operations.hidden,true);
