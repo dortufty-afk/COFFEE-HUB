@@ -6,34 +6,47 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ConfigDict, field_validator
-from sqlalchemy import create_engine, text
+from sqlalchemy import text as sql_text, inspect
+try:
+    from .database import build_engine, statement, columns, insert_record
+except ImportError:
+    from database import build_engine, statement, columns, insert_record
 
 ROOT = Path(__file__).resolve().parents[1]
-(ROOT / 'data').mkdir(exist_ok=True)
-active_file=ROOT/'data/active_database.txt'
+DATA=Path(os.getenv('COFFEE_DATA_DIR', '/tmp/coffee-hub' if os.getenv('VERCEL') else str(ROOT/'data')))
+DATA.mkdir(parents=True,exist_ok=True)
+active_file=DATA/'active_database.txt'
 active_name=active_file.read_text().strip() if active_file.exists() else 'local.db'
 if active_name not in ['local.db','coffee.db']: raise RuntimeError('Invalid active database')
-engine = create_engine(os.getenv('DATABASE_URL', 'sqlite:///' + str(ROOT / 'data'/active_name)), connect_args={'check_same_thread': False})
+database_url=os.getenv('DATABASE_URL', 'sqlite:///' + str(DATA/active_name))
+if os.getenv('VERCEL') and not database_url.startswith(('postgres://','postgresql://','postgresql+psycopg2://')): raise RuntimeError('A persistent PostgreSQL DATABASE_URL is required on Vercel')
+engine=build_engine(database_url)
+HOSTED=engine.dialect.name=='postgresql'
+if HOSTED:
+    from .cloud_seed import initialize_cloud
+    initialize_cloud(engine)
+def text(sql):return statement(sql,HOSTED)
 app = FastAPI(title='Sozidatel Coffee Hub', version='0.1.0')
 def now(): return datetime.now(timezone.utc).isoformat()
 def password(value, salt): return hashlib.scrypt(value.encode(), salt=salt.encode(), n=16384, r=8, p=1).hex()
-with engine.begin() as c:
-    for ddl in [
-        'CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, login TEXT UNIQUE, salt TEXT, password TEXT, role TEXT)',
-        'CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, created TEXT)',
-        'CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY, name TEXT, category TEXT, price INTEGER, stock INTEGER)',
-        'CREATE TABLE IF NOT EXISTS shifts (id INTEGER PRIMARY KEY, user_id INTEGER, opened TEXT, closed TEXT, opening INTEGER, actual INTEGER)',
-        'CREATE TABLE IF NOT EXISTS sales (id INTEGER PRIMARY KEY, request_key TEXT UNIQUE, user_id INTEGER, shift_id INTEGER, total INTEGER, method TEXT, created TEXT)',
-        'CREATE TABLE IF NOT EXISTS sale_lines (sale_id INTEGER, product_id INTEGER, quantity INTEGER, price INTEGER)',
-        'CREATE TABLE IF NOT EXISTS movements (id INTEGER PRIMARY KEY, product_id INTEGER, quantity INTEGER, sale_id INTEGER, created TEXT)',
-        'CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, user_id INTEGER, action TEXT, created TEXT)']:
-        c.execute(text(ddl))
-    if 'active' not in [r[1] for r in c.execute(text('PRAGMA table_info(users)'))]:
-        c.execute(text('ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1'))
-    if not c.execute(text('SELECT count(*) FROM products')).scalar():
-        for name,cat,price in [('Эспрессо','Кофе',15000),('Капучино','Кофе',23000),('Латте','Кофе',26000),('Фильтр кофе','Кофе',19000),('Чай','Напитки',18000),('Круассан','Выпечка',22000)]:
-            c.execute(text('INSERT INTO products(name,category,price,stock) VALUES (:n,:c,:p,100)'),dict(n=name,c=cat,p=price))
-
+if not HOSTED:
+    with engine.begin() as c:
+        for ddl in [
+            'CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, login TEXT UNIQUE, salt TEXT, password TEXT, role TEXT)',
+            'CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, created TEXT)',
+            'CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY, name TEXT, category TEXT, price INTEGER, stock INTEGER)',
+            'CREATE TABLE IF NOT EXISTS shifts (id INTEGER PRIMARY KEY, user_id INTEGER, opened TEXT, closed TEXT, opening INTEGER, actual INTEGER)',
+            'CREATE TABLE IF NOT EXISTS sales (id INTEGER PRIMARY KEY, request_key TEXT UNIQUE, user_id INTEGER, shift_id INTEGER, total INTEGER, method TEXT, created TEXT)',
+            'CREATE TABLE IF NOT EXISTS sale_lines (sale_id INTEGER, product_id INTEGER, quantity INTEGER, price INTEGER)',
+            'CREATE TABLE IF NOT EXISTS movements (id INTEGER PRIMARY KEY, product_id INTEGER, quantity INTEGER, sale_id INTEGER, created TEXT)',
+            'CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, user_id INTEGER, action TEXT, created TEXT)']:
+            c.execute(text(ddl))
+        if 'active' not in columns(c,'users'):
+            c.execute(text('ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1'))
+        if not HOSTED and not c.execute(text('SELECT count(*) FROM products')).scalar():
+            for name,cat,price in [('Эспрессо','Кофе',15000),('Капучино','Кофе',23000),('Латте','Кофе',26000),('Фильтр кофе','Кофе',19000),('Чай','Напитки',18000),('Круассан','Выпечка',22000)]:
+                c.execute(text('INSERT INTO products(name,category,price,stock) VALUES (:n,:c,:p,100)'),dict(n=name,c=cat,p=price))
+    
 class Credentials(BaseModel):
     login: str = Field(min_length=3,max_length=80)
     password: str = Field(min_length=10,max_length=128)
@@ -60,6 +73,7 @@ def user(token):
 def audit(c,uid,action): c.execute(text('INSERT INTO audit(user_id,action,created) VALUES (:u,:a,:t)'),dict(u=uid,a=action,t=now()))
 @app.post('/api/setup')
 def setup(body: Credentials):
+    if HOSTED or os.getenv('COFFEE_PUBLIC_TEST')=='1': raise HTTPException(403,'Публичная регистрация отключена')
     with engine.begin() as c:
         if c.execute(text('SELECT count(*) FROM users')).scalar(): raise HTTPException(409,'Первичная настройка уже выполнена')
         salt=secrets.token_hex(16)
@@ -67,7 +81,7 @@ def setup(body: Credentials):
     return {'ok':True}
 @app.get('/api/status')
 def status():
-    with engine.connect() as c: return {'setup_required':not bool(c.execute(text('SELECT count(*) FROM users')).scalar()),'mode':'IMPORT_REVIEW' if active_name=='coffee.db' else 'LOCAL_DEV'}
+    with engine.connect() as c: return {'setup_required':not bool(c.execute(text('SELECT count(*) FROM users')).scalar()),'mode':'CAFE_TEST' if HOSTED or os.getenv('COFFEE_PUBLIC_TEST')=='1' else 'IMPORT_REVIEW' if active_name=='coffee.db' else 'LOCAL_DEV'}
 @app.post('/api/login')
 def login(body: Credentials):
     with engine.begin() as c:
@@ -80,13 +94,9 @@ def login(body: Credentials):
 def products(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c:
-        rows=[]
-        for row in c.execute(text('SELECT * FROM products')).mappings().all():
-            item=dict(row)
-            imported=c.execute(text("SELECT 1 FROM imported_catalog WHERE kind='dish' AND product_id=:p"),dict(p=row['id'])).first()
-            item['sale_block_reason']=('Не опубликована техкарта. Администратору нужно проверить состав в разделе «Техкарты».' if imported and not recipe_for(c,row['id']) and not piece_inventory(c,row['id']) else '')
-            rows.append(item)
-        return rows
+        reason='Не опубликована техкарта. Администратору нужно проверить состав в разделе «Техкарты».'
+        return list(c.execute(text("SELECT p.*,CASE WHEN ic.product_id IS NOT NULL AND r.product_id IS NULL AND m.product_id IS NULL THEN :reason ELSE '' END AS sale_block_reason FROM products p LEFT JOIN (SELECT DISTINCT product_id FROM imported_catalog WHERE kind='dish') ic ON ic.product_id=p.id LEFT JOIN (SELECT DISTINCT product_id FROM recipes) r ON r.product_id=p.id LEFT JOIN product_inventory_modes m ON m.product_id=p.id AND m.mode='piece' ORDER BY p.id"),dict(reason=reason)).mappings())
+
 @app.get('/api/shift')
 def shift(x_token: str = Header(default='')):
     u=user(x_token)
@@ -140,7 +150,7 @@ def sell(body: Sale,x_token: str = Header(default='')):
         else:
             if body.payments: raise HTTPException(422,'Разбивка оплат допустима только для смешанной оплаты')
             payments=[Payment(method=body.method,amount=total)]
-        result=c.execute(text('INSERT INTO sales(request_key,user_id,shift_id,total,method,created) VALUES (:k,:u,:s,:t,:m,:d)'),dict(k=body.request_key,u=u['id'],s=shift,t=total,m=body.method,d=now()))
+        result=insert_record(c,text('INSERT INTO sales(request_key,user_id,shift_id,total,method,created) VALUES (:k,:u,:s,:t,:m,:d)'),dict(k=body.request_key,u=u['id'],s=shift,t=total,m=body.method,d=now()))
         sid=result.lastrowid
         for payment in payments: c.execute(text('INSERT INTO sale_payments VALUES (:s,:m,:a)'),dict(s=sid,m=payment.method,a=payment.amount))
         for p,q in rows:
@@ -234,7 +244,7 @@ def create_user(body: NewUser,x_token: str = Header(default='')):
         c.execute(text('UPDATE users SET active=active WHERE id=:u'),dict(u=u['id']))
         if c.execute(text('SELECT id FROM users WHERE lower(login)=lower(:l)'),dict(l=body.login)).first(): raise HTTPException(409,'Логин уже занят')
         salt=secrets.token_hex(16)
-        result=c.execute(text('INSERT INTO users(login,salt,password,role,active) VALUES (:l,:s,:p,:r,1)'),dict(l=body.login,s=salt,p=password(body.password,salt),r=body.role))
+        result=insert_record(c,text('INSERT INTO users(login,salt,password,role,active) VALUES (:l,:s,:p,:r,1)'),dict(l=body.login,s=salt,p=password(body.password,salt),r=body.role))
         audit(c,u['id'],f'Создание сотрудника {result.lastrowid}, роль {body.role}')
     return {'id':result.lastrowid}
 
@@ -252,12 +262,13 @@ def user_state(uid: int,body: UserState,x_token: str = Header(default='')):
     return {'ok':True}
 
 # Separate documents retain receipt prices and write-off reasons without rewriting sales.
-with engine.begin() as c:
-    if 'document_id' not in [r[1] for r in c.execute(text('PRAGMA table_info(movements)'))]:
-        c.execute(text('ALTER TABLE movements ADD COLUMN document_id INTEGER'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS stock_documents (id INTEGER PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL, reference TEXT NOT NULL, created TEXT NOT NULL)'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS stock_document_lines (document_id INTEGER NOT NULL, product_id INTEGER NOT NULL, quantity INTEGER NOT NULL, unit_cost INTEGER NOT NULL)'))
-
+if not HOSTED:
+    with engine.begin() as c:
+        if 'document_id' not in columns(c,'movements'):
+            c.execute(text('ALTER TABLE movements ADD COLUMN document_id INTEGER'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS stock_documents (id INTEGER PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL, reference TEXT NOT NULL, created TEXT NOT NULL)'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS stock_document_lines (document_id INTEGER NOT NULL, product_id INTEGER NOT NULL, quantity INTEGER NOT NULL, unit_cost INTEGER NOT NULL)'))
+    
 class StockLine(StrictModel):
     product_id: int = Field(gt=0)
     quantity: int = Field(ge=1,le=100000)
@@ -288,7 +299,7 @@ def post_stock(body: StockDocument,x_token: str = Header(default='')):
             product=c.execute(text('SELECT stock FROM products WHERE id=:p'),dict(p=line.product_id)).first()
             if not product: raise HTTPException(404,'Товар не найден')
             if body.kind=='writeoff' and product[0]<line.quantity: raise HTTPException(409,'Недостаточно остатка для списания')
-        result=c.execute(text('INSERT INTO stock_documents(request_key,user_id,kind,reference,created) VALUES (:k,:u,:t,:r,:d)'),dict(k=body.request_key,u=u['id'],t=body.kind,r=body.reference.strip(),d=now()))
+        result=insert_record(c,text('INSERT INTO stock_documents(request_key,user_id,kind,reference,created) VALUES (:k,:u,:t,:r,:d)'),dict(k=body.request_key,u=u['id'],t=body.kind,r=body.reference.strip(),d=now()))
         did=result.lastrowid
         for line in body.lines:
             q=line.quantity if body.kind=='receipt' else -line.quantity
@@ -302,27 +313,29 @@ def post_stock(body: StockDocument,x_token: str = Header(default='')):
 def stock_documents(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c:
-        return list(c.execute(text('SELECT d.id,d.kind,d.reference,d.created,u.login,SUM(l.quantity*l.unit_cost) AS total FROM stock_documents d JOIN users u ON u.id=d.user_id JOIN stock_document_lines l ON l.document_id=d.id GROUP BY d.id ORDER BY d.id DESC LIMIT 100')).mappings())
+        return list(c.execute(text('SELECT d.id,d.kind,d.reference,d.created,u.login,SUM(l.quantity*l.unit_cost) AS total FROM stock_documents d JOIN users u ON u.id=d.user_id JOIN stock_document_lines l ON l.document_id=d.id GROUP BY d.id,u.login ORDER BY d.id DESC LIMIT 100')).mappings())
 
 @app.get('/api/stock/movements')
 def stock_movements(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c: return list(c.execute(text('SELECT m.id,p.name,m.quantity,m.sale_id,m.document_id,m.created FROM movements m JOIN products p ON p.id=m.product_id ORDER BY m.id DESC LIMIT 200')).mappings())
 
-with engine.begin() as c:
-    for ddl in [
-        'CREATE TABLE IF NOT EXISTS ingredients (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, unit TEXT NOT NULL, stock INTEGER NOT NULL, cost_per_unit INTEGER NOT NULL)',
-        'CREATE TABLE IF NOT EXISTS recipes (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL, version INTEGER NOT NULL, created TEXT NOT NULL, UNIQUE(product_id,version))',
-        'CREATE TABLE IF NOT EXISTS recipe_lines (recipe_id INTEGER NOT NULL, ingredient_id INTEGER NOT NULL, quantity INTEGER NOT NULL)',
-        'CREATE TABLE IF NOT EXISTS ingredient_movements (id INTEGER PRIMARY KEY, ingredient_id INTEGER NOT NULL, quantity INTEGER NOT NULL, sale_id INTEGER, recipe_id INTEGER, created TEXT NOT NULL)',
-        'CREATE TABLE IF NOT EXISTS sale_recipe_snapshots (sale_id INTEGER NOT NULL, product_id INTEGER NOT NULL, recipe_id INTEGER NOT NULL, cost INTEGER NOT NULL)']:
-        c.execute(text(ddl))
-
-with engine.begin() as c:
-    c.execute(text('CREATE TABLE IF NOT EXISTS product_inventory_modes (product_id INTEGER PRIMARY KEY,mode TEXT NOT NULL,source TEXT NOT NULL)'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS recipe_source_details (recipe_id INTEGER PRIMARY KEY,payload TEXT NOT NULL)'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS source_data_imports (source_key TEXT PRIMARY KEY,actor_id INTEGER NOT NULL,created TEXT NOT NULL,payload TEXT NOT NULL)'))
-
+if not HOSTED:
+    with engine.begin() as c:
+        for ddl in [
+            'CREATE TABLE IF NOT EXISTS ingredients (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, unit TEXT NOT NULL, stock INTEGER NOT NULL, cost_per_unit INTEGER NOT NULL)',
+            'CREATE TABLE IF NOT EXISTS recipes (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL, version INTEGER NOT NULL, created TEXT NOT NULL, UNIQUE(product_id,version))',
+            'CREATE TABLE IF NOT EXISTS recipe_lines (recipe_id INTEGER NOT NULL, ingredient_id INTEGER NOT NULL, quantity INTEGER NOT NULL)',
+            'CREATE TABLE IF NOT EXISTS ingredient_movements (id INTEGER PRIMARY KEY, ingredient_id INTEGER NOT NULL, quantity INTEGER NOT NULL, sale_id INTEGER, recipe_id INTEGER, created TEXT NOT NULL)',
+            'CREATE TABLE IF NOT EXISTS sale_recipe_snapshots (sale_id INTEGER NOT NULL, product_id INTEGER NOT NULL, recipe_id INTEGER NOT NULL, cost INTEGER NOT NULL)']:
+            c.execute(text(ddl))
+    
+if not HOSTED:
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE IF NOT EXISTS product_inventory_modes (product_id INTEGER PRIMARY KEY,mode TEXT NOT NULL,source TEXT NOT NULL)'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS recipe_source_details (recipe_id INTEGER PRIMARY KEY,payload TEXT NOT NULL)'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS source_data_imports (source_key TEXT PRIMARY KEY,actor_id INTEGER NOT NULL,created TEXT NOT NULL,payload TEXT NOT NULL)'))
+    
 def piece_inventory(c,pid):
     return bool(c.execute(text("SELECT 1 FROM product_inventory_modes WHERE product_id=:p AND mode='piece'"),dict(p=pid)).first())
 
@@ -362,7 +375,7 @@ def create_ingredient(body: Ingredient,x_token: str = Header(default='')):
         c.execute(text('UPDATE products SET stock=stock WHERE id=1'))
         if len(body.name.strip())<2: raise HTTPException(422,'Укажите название ингредиента')
         if c.execute(text('SELECT id FROM ingredients WHERE lower(name)=lower(:n)'),dict(n=body.name.strip())).first(): raise HTTPException(409,'Ингредиент уже существует')
-        r=c.execute(text('INSERT INTO ingredients(name,unit,stock,cost_per_unit) VALUES (:n,:u,:s,:c)'),dict(n=body.name.strip(),u=body.unit,s=body.stock,c=body.cost_per_unit))
+        r=insert_record(c,text('INSERT INTO ingredients(name,unit,stock,cost_per_unit) VALUES (:n,:u,:s,:c)'),dict(n=body.name.strip(),u=body.unit,s=body.stock,c=body.cost_per_unit))
         c.execute(text('INSERT INTO ingredient_movements(ingredient_id,quantity,created) VALUES (:i,:q,:d)'),dict(i=r.lastrowid,q=body.stock,d=now()))
         audit(c,u['id'],f'Создание ингредиента {r.lastrowid} с начальным остатком {body.stock}')
     return {'id':r.lastrowid}
@@ -379,7 +392,7 @@ def create_recipe(pid: int,body: Recipe,x_token: str = Header(default='')):
         for line in body.lines:
             if not c.execute(text('SELECT id FROM ingredients WHERE id=:i'),dict(i=line.ingredient_id)).first(): raise HTTPException(404,'Ингредиент не найден')
         old=recipe_for(c,pid);version=old['version']+1 if old else 1
-        r=c.execute(text('INSERT INTO recipes(product_id,version,created) VALUES (:p,:v,:d)'),dict(p=pid,v=version,d=now()))
+        r=insert_record(c,text('INSERT INTO recipes(product_id,version,created) VALUES (:p,:v,:d)'),dict(p=pid,v=version,d=now()))
         for line in body.lines: c.execute(text('INSERT INTO recipe_lines(recipe_id,ingredient_id,quantity,quantity_exact) VALUES (:r,:i,:q,:exact)'),dict(r=r.lastrowid,i=line.ingredient_id,q=int(line.quantity),exact=str(line.quantity)))
         audit(c,u['id'],f'Рецептура товара {pid}, версия {version}')
     return {'id':r.lastrowid,'version':version}
@@ -389,15 +402,19 @@ def recipes(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c:
         rows=list(c.execute(text('SELECT r.*,p.name FROM recipes r JOIN products p ON p.id=r.product_id ORDER BY r.id DESC')).mappings())
-        return [dict(r,source_details=(json.loads(c.execute(text('SELECT payload FROM recipe_source_details WHERE recipe_id=:r'),dict(r=r['id'])).scalar() or '{}')),lines=[dict(l) for l in c.execute(text('SELECT l.recipe_id,l.ingredient_id,COALESCE(l.quantity_exact,l.quantity) AS quantity,i.name,i.unit,COALESCE(i.cost_exact,i.cost_per_unit) AS cost_per_unit FROM recipe_lines l JOIN ingredients i ON i.id=l.ingredient_id WHERE recipe_id=:r'),dict(r=r['id'])).mappings()]) for r in rows]
+        details={r['recipe_id']:json.loads(r['payload']) for r in c.execute(text('SELECT * FROM recipe_source_details')).mappings()}
+        lines={}
+        for line in c.execute(text('SELECT l.recipe_id,l.ingredient_id,COALESCE(l.quantity_exact,l.quantity) AS quantity,i.name,i.unit,COALESCE(i.cost_exact,i.cost_per_unit) AS cost_per_unit FROM recipe_lines l JOIN ingredients i ON i.id=l.ingredient_id')).mappings():lines.setdefault(line['recipe_id'],[]).append(dict(line))
+        return [dict(r,source_details=details.get(r['id'],{}),lines=lines.get(r['id'],[])) for r in rows]
 
-with engine.begin() as c:
-    c.execute(text('CREATE TABLE IF NOT EXISTS returns (id INTEGER PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, sale_id INTEGER NOT NULL, user_id INTEGER NOT NULL, reason TEXT NOT NULL, total INTEGER NOT NULL, created TEXT NOT NULL)'))
-    if 'shift_id' not in [r[1] for r in c.execute(text('PRAGMA table_info(returns)'))]:
-        c.execute(text('ALTER TABLE returns ADD COLUMN shift_id INTEGER'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS return_lines (return_id INTEGER NOT NULL, product_id INTEGER NOT NULL, quantity INTEGER NOT NULL)'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS drafts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, updated TEXT NOT NULL)'))
-
+if not HOSTED:
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE IF NOT EXISTS returns (id INTEGER PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, sale_id INTEGER NOT NULL, user_id INTEGER NOT NULL, reason TEXT NOT NULL, total INTEGER NOT NULL, created TEXT NOT NULL)'))
+        if 'shift_id' not in columns(c,'returns'):
+            c.execute(text('ALTER TABLE returns ADD COLUMN shift_id INTEGER'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS return_lines (return_id INTEGER NOT NULL, product_id INTEGER NOT NULL, quantity INTEGER NOT NULL)'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS drafts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, updated TEXT NOT NULL)'))
+    
 class ReturnRequest(StrictModel):
     request_key: str = Field(min_length=16,max_length=100)
     reason: str = Field(min_length=3,max_length=500)
@@ -428,7 +445,7 @@ def return_sale(sid: int,body: ReturnRequest,x_token: str = Header(default='')):
             returned=c.execute(text('SELECT COALESCE(SUM(l.quantity),0) FROM return_lines l JOIN returns r ON r.id=l.return_id WHERE r.sale_id=:s AND l.product_id=:p'),dict(s=sid,p=pid)).scalar()
             if not line or returned+quantity>line['quantity']: raise HTTPException(409,'Возврат превышает проданное количество')
             total+=quantity*line['price']
-        r=c.execute(text('INSERT INTO returns(request_key,sale_id,user_id,reason,total,created) VALUES (:k,:s,:u,:r,:t,:d)'),dict(k=body.request_key,s=sid,u=u['id'],r=body.reason.strip(),t=total,d=now()))
+        r=insert_record(c,text('INSERT INTO returns(request_key,sale_id,user_id,reason,total,created) VALUES (:k,:s,:u,:r,:t,:d)'),dict(k=body.request_key,s=sid,u=u['id'],r=body.reason.strip(),t=total,d=now()))
         c.execute(text('UPDATE returns SET shift_id=:s WHERE id=:r'),dict(s=active_shift,r=r.lastrowid))
         for pid,q in requested.items(): c.execute(text('INSERT INTO return_lines VALUES (:r,:p,:q)'),dict(r=r.lastrowid,p=pid,q=q))
         audit(c,u['id'],f'Тестовый возврат {r.lastrowid} к продаже {sid}; {total} коп.')
@@ -456,7 +473,7 @@ def save_draft(body: Draft,x_token: str = Header(default='')):
     u=user(x_token)
     if u['role'] not in ['admin','barista']: raise HTTPException(403,'Нет права создавать заказы')
     with engine.begin() as c:
-        r=c.execute(text('INSERT INTO drafts(user_id,name,payload,updated) VALUES (:u,:n,:p,:d)'),dict(u=u['id'],n=body.name,p=json.dumps([l.model_dump() for l in body.lines]),d=now()))
+        r=insert_record(c,text('INSERT INTO drafts(user_id,name,payload,updated) VALUES (:u,:n,:p,:d)'),dict(u=u['id'],n=body.name,p=json.dumps([l.model_dump() for l in body.lines]),d=now()))
     return {'id':r.lastrowid}
 
 @app.get('/api/drafts')
@@ -467,7 +484,8 @@ def drafts(x_token: str = Header(default='')):
 @app.post('/api/backups')
 def backup(x_token: str = Header(default='')):
     u=administrator(x_token)
-    directory=ROOT/'data/backups';directory.mkdir(exist_ok=True)
+    if HOSTED: raise HTTPException(501,'Резервирование PostgreSQL выполняется средствами облачной базы; локальная SQLite-копия здесь недоступна')
+    directory=DATA/'backups';directory.mkdir(exist_ok=True)
     name='backup-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+secrets.token_hex(4)+'.db'
     with engine.connect() as c:
         source=c.connection.driver_connection
@@ -492,7 +510,7 @@ def add_product(body: MenuProduct,x_token: str = Header(default='')):
     with engine.begin() as c:
         c.execute(text('UPDATE products SET stock=stock WHERE id=1'))
         if c.execute(text('SELECT id FROM products WHERE lower(name)=lower(:n)'),dict(n=body.name.strip())).first(): raise HTTPException(409,'Название уже существует')
-        r=c.execute(text('INSERT INTO products(name,category,price,stock,approved) VALUES (:n,:c,:p,0,0)'),dict(n=body.name.strip(),c=body.category.strip(),p=body.price))
+        r=insert_record(c,text('INSERT INTO products(name,category,price,stock,approved) VALUES (:n,:c,:p,0,0)'),dict(n=body.name.strip(),c=body.category.strip(),p=body.price))
         audit(c,u['id'],f'Создание товара {r.lastrowid}, цена {body.price}')
     return {'id':r.lastrowid}
 
@@ -535,15 +553,17 @@ def summary(x_token: str = Header(default='')):
         cost=c.execute(text('SELECT COALESCE(SUM(cost),0) FROM sale_recipe_snapshots')).scalar()
         return dict(orders=sales['orders'],gross=sales['gross'],refunds=refunds,net=sales['gross']-refunds,recipe_cost=cost,notice='Стоимость сырья рассчитана только для продаж с техкартами. Это не прибыль и не полный P&L.')
 
-with engine.begin() as c:
-    c.execute(text('CREATE TABLE IF NOT EXISTS sale_payments (sale_id INTEGER NOT NULL, method TEXT NOT NULL, amount INTEGER NOT NULL, UNIQUE(sale_id,method))'))
-    c.execute(text("INSERT INTO sale_payments(sale_id,method,amount) SELECT id,method,total FROM sales WHERE method IN ('cash','card') AND NOT EXISTS (SELECT 1 FROM sale_payments p WHERE p.sale_id=sales.id)"))
-
-with engine.begin() as c:
-    c.execute(text('CREATE TABLE IF NOT EXISTS imported_catalog (kind TEXT,external_id TEXT,name TEXT,category TEXT,unit TEXT,balance TEXT,cost TEXT,product_id INTEGER,payload TEXT,PRIMARY KEY(kind,external_id))'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS import_archive (file_hash TEXT,sheet TEXT,row_number INTEGER,payload TEXT,PRIMARY KEY(file_hash,sheet,row_number))'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS import_files (file_hash TEXT PRIMARY KEY,name TEXT)'))
-
+if not HOSTED:
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE IF NOT EXISTS sale_payments (sale_id INTEGER NOT NULL, method TEXT NOT NULL, amount INTEGER NOT NULL, UNIQUE(sale_id,method))'))
+        c.execute(text("INSERT INTO sale_payments(sale_id,method,amount) SELECT id,method,total FROM sales WHERE method IN ('cash','card') AND NOT EXISTS (SELECT 1 FROM sale_payments p WHERE p.sale_id=sales.id)"))
+    
+if not HOSTED:
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE IF NOT EXISTS imported_catalog (kind TEXT,external_id TEXT,name TEXT,category TEXT,unit TEXT,balance TEXT,cost TEXT,product_id INTEGER,payload TEXT,PRIMARY KEY(kind,external_id))'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS import_archive (file_hash TEXT,sheet TEXT,row_number INTEGER,payload TEXT,PRIMARY KEY(file_hash,sheet,row_number))'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS import_files (file_hash TEXT PRIMARY KEY,name TEXT)'))
+    
 @app.get('/api/imported/catalog')
 def imported_catalog(kind: Literal['dish','ingredient','modifier']='dish',x_token: str = Header(default='')):
     user(x_token)
@@ -564,14 +584,15 @@ def imported_rows(file_hash: str,x_token: str = Header(default='')):
 def recipe_drafts(x_token: str = Header(default='')):
     user(x_token)
     with engine.connect() as c:
-        exists=c.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='recipe_import_drafts'")).first()
+        exists=inspect(c).has_table('recipe_import_drafts')
         if not exists: return []
         return [dict(id=r['id'],status=r['status'],**json.loads(r['payload'])) for r in c.execute(text("SELECT * FROM recipe_import_drafts WHERE status!='SUPERSEDED' ORDER BY id")).mappings()]
 
-with engine.begin() as c:
-    c.execute(text('CREATE TABLE IF NOT EXISTS recipe_import_drafts (id INTEGER PRIMARY KEY,source_key TEXT UNIQUE,name TEXT,payload TEXT,status TEXT)'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS recipe_import_publications (draft_id INTEGER PRIMARY KEY,recipe_id INTEGER NOT NULL,product_id INTEGER NOT NULL,actor_id INTEGER NOT NULL,created TEXT NOT NULL)'))
-
+if not HOSTED:
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE IF NOT EXISTS recipe_import_drafts (id INTEGER PRIMARY KEY,source_key TEXT UNIQUE,name TEXT,payload TEXT,status TEXT)'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS recipe_import_publications (draft_id INTEGER PRIMARY KEY,recipe_id INTEGER NOT NULL,product_id INTEGER NOT NULL,actor_id INTEGER NOT NULL,created TEXT NOT NULL)'))
+    
 class PublishRecipeLine(ExactQuantity):
     source_index: int = Field(ge=0)
     ingredient_id: int = Field(gt=0)
@@ -605,7 +626,7 @@ def publish_recipe(did: int,body: PublishRecipe,x_token: str = Header(default=''
         if any(q>1000000 for q in totals.values()): raise HTTPException(422,'Превышено допустимое количество')
         old_recipe=recipe_for(c,body.product_id)
         version=old_recipe['version']+1 if old_recipe else 1
-        r=c.execute(text('INSERT INTO recipes(product_id,version,created) VALUES (:p,:v,:d)'),dict(p=body.product_id,v=version,d=now()))
+        r=insert_record(c,text('INSERT INTO recipes(product_id,version,created) VALUES (:p,:v,:d)'),dict(p=body.product_id,v=version,d=now()))
         rid=r.lastrowid
         for iid,q in totals.items(): c.execute(text('INSERT INTO recipe_lines(recipe_id,ingredient_id,quantity,quantity_exact) VALUES (:r,:i,:q,:exact)'),dict(r=rid,i=iid,q=int(q),exact=str(q)))
         c.execute(text('INSERT INTO recipe_import_publications VALUES (:d,:r,:p,:u,:t)'),dict(d=did,r=rid,p=body.product_id,u=u['id'],t=now()))
@@ -613,16 +634,18 @@ def publish_recipe(did: int,body: PublishRecipe,x_token: str = Header(default=''
         audit(c,u['id'],f'Проверка черновика {did}, техкарта {rid}, версия {version}; {body.comment.strip()}')
     return {'id':rid,'version':version}
 
-with engine.begin() as c:
-    if 'cost_exact' not in [r[1] for r in c.execute(text('PRAGMA table_info(ingredients)'))]:
-        c.execute(text('ALTER TABLE ingredients ADD COLUMN cost_exact TEXT'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS ingredient_import_links (external_id TEXT PRIMARY KEY,ingredient_id INTEGER UNIQUE NOT NULL,source_balance TEXT,source_unit TEXT,source_cost TEXT)'))
-
-with engine.begin() as c:
-    for table,column in [('ingredients','stock_exact'),('recipe_lines','quantity_exact'),('ingredient_movements','quantity_exact')]:
-        if column not in [r[1] for r in c.execute(text('PRAGMA table_info('+table+')'))]: c.execute(text('ALTER TABLE '+table+' ADD COLUMN '+column+' TEXT'))
-    c.execute(text('CREATE TABLE IF NOT EXISTS ingredient_receipts (id INTEGER PRIMARY KEY,request_key TEXT UNIQUE,payload TEXT NOT NULL,user_id INTEGER,created TEXT)'))
-
+if not HOSTED:
+    with engine.begin() as c:
+        if 'cost_exact' not in columns(c,'ingredients'):
+            c.execute(text('ALTER TABLE ingredients ADD COLUMN cost_exact TEXT'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS ingredient_import_links (external_id TEXT PRIMARY KEY,ingredient_id INTEGER UNIQUE NOT NULL,source_balance TEXT,source_unit TEXT,source_cost TEXT)'))
+    
+if not HOSTED:
+    with engine.begin() as c:
+        for table,column in [('ingredients','stock_exact'),('recipe_lines','quantity_exact'),('ingredient_movements','quantity_exact')]:
+            if column not in columns(c,table): c.execute(text('ALTER TABLE '+table+' ADD COLUMN '+column+' TEXT'))
+        c.execute(text('CREATE TABLE IF NOT EXISTS ingredient_receipts (id INTEGER PRIMARY KEY,request_key TEXT UNIQUE,payload TEXT NOT NULL,user_id INTEGER,created TEXT)'))
+    
 class IngredientReceipt(ExactQuantity):
     ingredient_id: int = Field(gt=0)
     request_key: str = Field(min_length=16,max_length=100)
@@ -651,14 +674,15 @@ def receive_ingredient(body: IngredientReceipt,x_token: str = Header(default='')
         new_stock=stock+body.quantity
         new_cost=(stock*cost+body.total_cost)/new_stock
         c.execute(text('UPDATE ingredients SET stock_exact=:s,cost_exact=:c WHERE id=:i'),dict(s=str(new_stock),c=str(new_cost),i=body.ingredient_id))
-        r=c.execute(text('INSERT INTO ingredient_receipts(request_key,payload,user_id,created) VALUES (:k,:p,:u,:d)'),dict(k=body.request_key,p=payload,u=u['id'],d=now()))
+        r=insert_record(c,text('INSERT INTO ingredient_receipts(request_key,payload,user_id,created) VALUES (:k,:p,:u,:d)'),dict(k=body.request_key,p=payload,u=u['id'],d=now()))
         c.execute(text('INSERT INTO ingredient_movements(ingredient_id,quantity,quantity_exact,created) VALUES (:i,0,:q,:d)'),dict(i=body.ingredient_id,q=str(body.quantity),d=now()))
         audit(c,u['id'],f'Приход ингредиента {body.ingredient_id}, документ {r.lastrowid}; {body.reference}')
     return {'id':r.lastrowid}
 
-with engine.begin() as c:
-    c.execute(text('CREATE TABLE IF NOT EXISTS ingredient_writeoffs (id INTEGER PRIMARY KEY,request_key TEXT UNIQUE NOT NULL,payload TEXT NOT NULL,user_id INTEGER NOT NULL,ingredient_id INTEGER NOT NULL,quantity TEXT NOT NULL,cost INTEGER NOT NULL,created TEXT NOT NULL)'))
-
+if not HOSTED:
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE IF NOT EXISTS ingredient_writeoffs (id INTEGER PRIMARY KEY,request_key TEXT UNIQUE NOT NULL,payload TEXT NOT NULL,user_id INTEGER NOT NULL,ingredient_id INTEGER NOT NULL,quantity TEXT NOT NULL,cost INTEGER NOT NULL,created TEXT NOT NULL)'))
+    
 class IngredientWriteoff(ExactQuantity):
     ingredient_id: int = Field(gt=0)
     request_key: str = Field(min_length=16,max_length=100)
@@ -685,7 +709,7 @@ def writeoff_ingredient(body: IngredientWriteoff,x_token: str = Header(default='
         if stock<body.quantity: raise HTTPException(409,'Недостаточно остатка для списания')
         cost=Decimal(i['cost_exact'] if i['cost_exact'] is not None else i['cost_per_unit'])
         value=int((body.quantity*cost).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
-        r=c.execute(text('INSERT INTO ingredient_writeoffs(request_key,payload,user_id,ingredient_id,quantity,cost,created) VALUES (:k,:p,:u,:i,:q,:v,:d)'),dict(k=body.request_key,p=payload,u=u['id'],i=body.ingredient_id,q=str(body.quantity),v=value,d=now()))
+        r=insert_record(c,text('INSERT INTO ingredient_writeoffs(request_key,payload,user_id,ingredient_id,quantity,cost,created) VALUES (:k,:p,:u,:i,:q,:v,:d)'),dict(k=body.request_key,p=payload,u=u['id'],i=body.ingredient_id,q=str(body.quantity),v=value,d=now()))
         c.execute(text('UPDATE ingredients SET stock_exact=:s WHERE id=:i'),dict(s=str(stock-body.quantity),i=body.ingredient_id))
         c.execute(text('INSERT INTO ingredient_movements(ingredient_id,quantity,quantity_exact,created) VALUES (:i,0,:q,:d)'),dict(i=body.ingredient_id,q=str(-body.quantity),d=now()))
         audit(c,u['id'],f'Списание ингредиента {body.ingredient_id}, документ {r.lastrowid}, {body.reason}; {body.comment}')
@@ -707,11 +731,12 @@ def ingredient_documents(x_token: str = Header(default='')):
             documents.append(dict(id=r['source_key'],kind='opening',name=p['name'],quantity=p['quantity'],unit=p['unit'],cost=0,reason='Начальный остаток Quick Resto на 29.11.2026',author=r['login'],created=r['created']))
         return sorted(documents,key=lambda d:(d['created'],str(d['id'])),reverse=True)[:500]
 
-with engine.begin() as c:
-    if 'approved' not in [r[1] for r in c.execute(text('PRAGMA table_info(products)'))]:
-        c.execute(text('ALTER TABLE products ADD COLUMN approved INTEGER NOT NULL DEFAULT 1'))
-        c.execute(text("UPDATE products SET approved=0 WHERE id IN (SELECT product_id FROM imported_catalog WHERE kind='dish')"))
-
+if not HOSTED:
+    with engine.begin() as c:
+        if 'approved' not in columns(c,'products'):
+            c.execute(text('ALTER TABLE products ADD COLUMN approved INTEGER NOT NULL DEFAULT 1'))
+            c.execute(text("UPDATE products SET approved=0 WHERE id IN (SELECT product_id FROM imported_catalog WHERE kind='dish')"))
+    
 class MenuApproval(StrictModel):
     approved: bool
 

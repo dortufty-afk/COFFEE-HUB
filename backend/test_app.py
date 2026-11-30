@@ -10,6 +10,11 @@ from app import app
 
 client=TestClient(app)
 
+def test_public_test_mode_disables_registration(monkeypatch):
+    monkeypatch.setenv('COFFEE_PUBLIC_TEST','1')
+    assert client.get('/api/status').json()['mode']=='CAFE_TEST'
+    assert client.post('/api/setup',json={'login':'blocked','password':'blocked-registration'}).status_code==403
+
 def test_sale_atomic_idempotent():
 
     credentials={'login':'testadmin','password':'test-password-123'}
