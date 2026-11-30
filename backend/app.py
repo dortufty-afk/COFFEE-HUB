@@ -178,7 +178,7 @@ def sell(body: Sale,x_token: str = Header(default='')):
             else:
                 c.execute(text('UPDATE products SET stock=stock-:q WHERE id=:p'),dict(q=q,p=p['id']))
                 c.execute(text('INSERT INTO movements(product_id,quantity,sale_id,created) VALUES (:p,:q,:s,:d)'),dict(p=p['id'],q=-q,s=sid,d=now()))
-        audit(c,u['id'],f'Тестовая продажа {sid}')
+        audit(c,u['id'],f'Продажа {sid}; способ оплаты {body.method}')
     return {'id':sid,'total':total}
 @app.get('/api/sales')
 def history(current_shift: bool = False,x_token: str = Header(default='')):
@@ -459,7 +459,7 @@ def return_sale(sid: int,body: ReturnRequest,x_token: str = Header(default='')):
         r=insert_record(c,text('INSERT INTO returns(request_key,sale_id,user_id,reason,total,created) VALUES (:k,:s,:u,:r,:t,:d)'),dict(k=body.request_key,s=sid,u=u['id'],r=body.reason.strip(),t=total,d=now()))
         c.execute(text('UPDATE returns SET shift_id=:s WHERE id=:r'),dict(s=active_shift,r=r.lastrowid))
         for pid,q in requested.items(): c.execute(text('INSERT INTO return_lines VALUES (:r,:p,:q)'),dict(r=r.lastrowid,p=pid,q=q))
-        audit(c,u['id'],f'Тестовый возврат {r.lastrowid} к продаже {sid}; {total} коп.')
+        audit(c,u['id'],f'Возврат {r.lastrowid} к продаже {sid}; {total} коп.')
     return {'id':r.lastrowid,'total':total}
 
 @app.get('/api/sales/{sid}/details')
@@ -473,7 +473,7 @@ def sale_details(sid: int,x_token: str = Header(default='')):
         returns=list(c.execute(text('SELECT id,total,reason,created FROM returns WHERE sale_id=:s ORDER BY id'),dict(s=sid)).mappings())
         payments=list(c.execute(text('SELECT method,amount FROM sale_payments WHERE sale_id=:s'),dict(s=sid)).mappings())
         movements=list(c.execute(text('SELECT i.name,i.unit,COALESCE(m.quantity_exact,CAST(m.quantity AS TEXT)) AS quantity,m.recipe_id FROM ingredient_movements m JOIN ingredients i ON i.id=m.ingredient_id WHERE m.sale_id=:s ORDER BY m.id'),dict(s=sid)).mappings())
-        return dict(sale=dict(sale),ingredient_movements=[dict(m) for m in movements],lines=[dict(l) for l in lines],returns=[dict(r) for r in returns],payments=[dict(p) for p in payments],fiscal_status='ДЕМО — НЕФИСКАЛЬНЫЙ ДОКУМЕНТ')
+        return dict(sale=dict(sale),ingredient_movements=[dict(m) for m in movements],lines=[dict(l) for l in lines],returns=[dict(r) for r in returns],payments=[dict(p) for p in payments],fiscal_status='УЧЁТНЫЙ ЧЕК - БЕЗ ФИСКАЛИЗАЦИИ (версия для приёмки)')
 
 import json, sqlite3
 class Draft(StrictModel):

@@ -284,6 +284,10 @@ def test_mixed_payment_exact_total_and_retry():
     r=client.post('/api/sales',headers=h,json=body)
     assert r.status_code==200
     assert r.json()['total']==44000
+    receipt=client.get('/api/sales/'+str(r.json()['id'])+'/details',headers=h).json()
+    assert sorted((p['method'],p['amount']) for p in receipt['payments'])==[('card',24000),('cash',20000)]
+    assert receipt['sale']['method']=='mixed'
+    assert 'БЕЗ ФИСКАЛИЗАЦИИ' in receipt['fiscal_status']
     assert client.post('/api/sales',headers=h,json=body).json()==r.json()
     after=client.get('/api/shift/report',headers=h).json()
     assert after['cash']==before['cash']+20000
