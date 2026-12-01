@@ -567,3 +567,47 @@ def test_admin_menu_groups_visibility_archive_and_retry():
     assert next(p for p in client.get('/api/products',headers=staff).json() if p['id']==pid)['approved']==1
     assert client.get('/api/menu/groups',headers=staff).status_code==403
     assert client.post('/api/menu/manage',headers=admin,json={'request_key':str(uuid.uuid4()),'action':'group_save','name':renamed}).status_code==409
+
+
+def test_warehouse_sections_cost_snapshots_and_moscow_day():
+    from app import engine,text
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    admin={'X-Token':client.post('/api/login',json={'login':'testadmin','password':'test-password-123'}).json()['token']}
+    account={'login':'overview-'+uuid.uuid4().hex[:7],'password':'overview-test-password','role':'barista'}
+    client.post('/api/users',headers=admin,json=account)
+    staff={'X-Token':client.post('/api/login',json=account).json()['token']}
+    client.post('/api/shift',headers=staff,json={'amount':0})
+    pid=client.post('/api/products',headers=admin,json={'name':'Pastry '+uuid.uuid4().hex,'category':'Bakery','price':15000}).json()['id']
+    client.post(f'/api/products/{pid}/approval',headers=admin,json={'approved':True})
+    receipt={'request_key':str(uuid.uuid4()),'kind':'receipt','reference':'Bakery invoice','lines':[{'product_id':pid,'quantity':10,'unit_cost':3333}]}
+    assert client.post('/api/stock/documents',headers=admin,json=receipt).status_code==200
+    body={'request_key':str(uuid.uuid4()),'method':'card','lines':[{'product_id':pid,'quantity':2}]}
+    sale=client.post('/api/sales',headers=staff,json=body).json()
+    assert client.post('/api/sales',headers=staff,json=body).json()==sale
+    # A later receipt price must not rewrite the cost of the preceding sale.
+    receipt['request_key']=str(uuid.uuid4());receipt['lines'][0]['unit_cost']=9000;receipt['lines'][0]['quantity']=1
+    client.post('/api/stock/documents',headers=admin,json=receipt)
+    iid=client.post('/api/ingredients',headers=admin,json={'name':'Raw '+uuid.uuid4().hex,'unit':'г','stock':100,'cost_per_unit':10}).json()['id']
+    drink=client.post('/api/products',headers=admin,json={'name':'Drink '+uuid.uuid4().hex,'category':'Drinks','price':20000}).json()['id']
+    client.post(f'/api/products/{drink}/approval',headers=admin,json={'approved':True})
+    client.post(f'/api/products/{drink}/recipes',headers=admin,json={'lines':[{'ingredient_id':iid,'quantity':'7.5'}]})
+    rs=client.post('/api/sales',headers=staff,json={'request_key':str(uuid.uuid4()),'method':'cash','lines':[{'product_id':drink,'quantity':1}]}).json()
+    day=datetime.now(ZoneInfo('Europe/Moscow')).date().isoformat()
+    response=client.get('/api/warehouse/overview?day='+day,headers=admin)
+    assert response.status_code==200,response.text
+    d=response.json();ready=next(r for r in d['goods_sales'] if r['sale_id']==sale['id'])
+    assert (ready['quantity'],ready['cost'],ready['revenue'],ready['difference'])==(2,6666,30000,23334)
+    prepared=next(r for r in d['recipe_sales'] if r['sale_id']==rs['id'])
+    assert prepared['cost']==75 and prepared['revenue']==20000
+    assert next(r for r in d['consumption'] if r['sale_id']==rs['id'])['quantity']=='-7.5'
+    assert next(r for r in d['goods'] if r['name']==ready['name'])['quantity']=='9'
+    assert not any(r['name']==prepared['name'] for r in d['goods'])
+    assert client.get('/api/warehouse/overview').status_code==401
+    assert client.get('/api/warehouse/overview?day=invalid',headers=admin).status_code==422
+    # UTC 21:30 belongs to the next calendar day in Moscow.
+    with engine.begin() as c:c.execute(text('UPDATE sales SET created=:d WHERE id=:s'),dict(d='2026-11-30T21:30:00+00:00',s=sale['id']))
+    nextday=client.get('/api/warehouse/overview?day=2026-12-01',headers=admin).json()
+    assert any(r['sale_id']==sale['id'] for r in nextday['goods_sales'])
+    previous=client.get('/api/warehouse/overview?day=2026-11-30',headers=admin).json()
+    assert not any(r['sale_id']==sale['id'] for r in previous['goods_sales'])

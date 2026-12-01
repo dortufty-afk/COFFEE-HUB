@@ -176,6 +176,9 @@ def sell(body: Sale,x_token: str = Header(default='')):
                     c.execute(text('INSERT INTO ingredient_movements(ingredient_id,quantity,quantity_exact,sale_id,recipe_id,created) VALUES (:i,0,:q,:s,:r,:d)'),dict(i=ingredient['ingredient_id'],q=str(-needed),s=sid,r=recipe['id'],d=now()))
                 c.execute(text('INSERT INTO sale_recipe_snapshots VALUES (:s,:p,:r,:c)'),dict(s=sid,p=p['id'],r=recipe['id'],c=int((Decimal(cost)/q).quantize(Decimal('1'),rounding=ROUND_HALF_UP))*q))
             else:
+                unit_cost,cost_source=ready_product_costs(c).get(p['id'],(None,'unknown'))
+                cost_payload=json.dumps(dict(total_cost=None if unit_cost is None else cents(unit_cost*q),unit_cost=None if unit_cost is None else str(unit_cost),source=cost_source))
+                c.execute(text('INSERT INTO source_data_imports(source_key,actor_id,created,payload) VALUES (:k,:u,:d,:p)'),dict(k=f'sale:cost:{sid}:{p["id"]}',u=u['id'],d=now(),p=cost_payload))
                 c.execute(text('UPDATE products SET stock=stock-:q WHERE id=:p'),dict(q=q,p=p['id']))
                 c.execute(text('INSERT INTO movements(product_id,quantity,sale_id,created) VALUES (:p,:q,:s,:d)'),dict(p=p['id'],q=-q,s=sid,d=now()))
         audit(c,u['id'],f'Продажа {sid}; способ оплаты {body.method}')
@@ -831,3 +834,61 @@ def manage_menu(body: MenuManagement,x_token: str = Header(default='')):
         c.execute(text('INSERT INTO source_data_imports(source_key,payload,actor_id,created) VALUES (:k,:p,:u,:d)'),dict(k=key,p=payload,u=u['id'],d=now()))
         audit(c,u['id'],'Управление меню: '+payload)
     return {'ok':True}
+
+
+def cents(value):
+    return int(Decimal(value).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
+
+def ready_product_costs(c):
+    result={}
+    for r in c.execute(text("SELECT product_id,cost FROM imported_catalog WHERE kind='dish' AND product_id IS NOT NULL ORDER BY external_id")).mappings():
+        try:
+            value=Decimal(str(r['cost']).strip().replace(',','.'))*100
+            if value.is_finite() and value>=0: result[r['product_id']]=(value,'import_2026-11-29')
+        except Exception: pass
+    for r in c.execute(text("SELECT l.product_id,l.unit_cost FROM stock_document_lines l JOIN stock_documents d ON d.id=l.document_id WHERE d.kind='receipt' ORDER BY d.id")).mappings():
+        result[r['product_id']]=(Decimal(r['unit_cost']),'receipt')
+    return result
+
+@app.get('/api/warehouse/overview')
+def warehouse_overview(day: str = '',x_token: str = Header(default='')):
+    from datetime import date,timedelta
+    from zoneinfo import ZoneInfo
+    u=user(x_token)
+    if u['role'] not in ['admin','owner','barista','sysadmin']: raise HTTPException(403,'Нет доступа к складу')
+    zone=ZoneInfo('Europe/Moscow')
+    try: selected=date.fromisoformat(day) if day else datetime.now(zone).date()
+    except ValueError: raise HTTPException(422,'Укажите дату в формате ГГГГ-ММ-ДД')
+    start=datetime.combine(selected,datetime.min.time(),zone).astimezone(timezone.utc)
+    end=start+timedelta(days=1)
+    def in_day(value):
+        stamp=datetime.fromisoformat(value.replace('Z','+00:00'))
+        if stamp.tzinfo is None: stamp=stamp.replace(tzinfo=timezone.utc)
+        return start<=stamp<end
+    with engine.connect() as c:
+        costs=ready_product_costs(c)
+        ingredients=[]
+        for row in c.execute(text('SELECT * FROM ingredients ORDER BY name')).mappings():
+            stock=Decimal(row['stock_exact'] if row['stock_exact'] is not None else row['stock'])
+            cost=Decimal(row['cost_exact'] if row['cost_exact'] is not None else row['cost_per_unit'])
+            ingredients.append(dict(name=row['name'],quantity=str(stock),unit=row['unit'],value=cents(stock*cost)))
+        goods=[]
+        for row in c.execute(text("SELECT p.* FROM products p WHERE NOT EXISTS(SELECT 1 FROM recipes r WHERE r.product_id=p.id) AND (p.stock<>0 OR EXISTS(SELECT 1 FROM stock_document_lines d WHERE d.product_id=p.id) OR EXISTS(SELECT 1 FROM product_inventory_modes m WHERE m.product_id=p.id AND m.mode='piece')) ORDER BY p.category,p.name")).mappings():
+            cost,source=costs.get(row['id'],(None,'unknown'))
+            goods.append(dict(name=row['name'],category=row['category'],quantity=str(row['stock']),unit='шт',unit_cost=None if cost is None else str(cost),value=None if cost is None else cents(cost*row['stock']),sale_price=row['price'],cost_source=source))
+        recipe_sales=[];goods_sales=[]
+        snapshots={}
+        for row in c.execute(text("SELECT source_key,payload FROM source_data_imports WHERE source_key LIKE 'sale:cost:%'")).mappings(): snapshots[row['source_key']]=json.loads(row['payload'])
+        rows=c.execute(text('SELECT s.id AS sale_id,s.created,s.method,l.product_id,l.quantity,l.price,p.name,p.category,r.recipe_id,r.cost FROM sales s JOIN sale_lines l ON l.sale_id=s.id JOIN products p ON p.id=l.product_id LEFT JOIN sale_recipe_snapshots r ON r.sale_id=s.id AND r.product_id=l.product_id ORDER BY s.id DESC')).mappings()
+        for row in rows:
+            if not in_day(row['created']): continue
+            item=dict(row);item['revenue']=row['quantity']*row['price']
+            if row['recipe_id'] is not None: item['cost_source']='recipe_snapshot';recipe_sales.append(item)
+            else:
+                saved=snapshots.get(f'sale:cost:{row["sale_id"]}:{row["product_id"]}',{})
+                item['cost']=saved.get('total_cost');item['cost_source']=saved.get('source','not_recorded');goods_sales.append(item)
+            item['difference']=None if item['cost'] is None else item['revenue']-item['cost']
+        consumption=[dict(r) for r in c.execute(text('SELECT m.sale_id,m.recipe_id,m.created,i.name,i.unit,COALESCE(m.quantity_exact,CAST(m.quantity AS TEXT)) AS quantity FROM ingredient_movements m JOIN ingredients i ON i.id=m.ingredient_id WHERE m.sale_id IS NOT NULL ORDER BY m.id DESC')).mappings() if in_day(r['created'])]
+        refunds=[dict(r) for r in c.execute(text('SELECT id,total,created FROM returns ORDER BY id DESC')).mappings() if in_day(r['created'])]
+        all_sales=recipe_sales+goods_sales
+        return dict(day=selected.isoformat(),as_of=datetime.now(zone).isoformat(),ingredients=ingredients,goods=goods,recipe_sales=recipe_sales,goods_sales=goods_sales,consumption=consumption,totals=dict(revenue=sum(r['revenue'] for r in all_sales),known_cost=sum(r['cost'] for r in all_sales if r['cost'] is not None),unknown_cost_lines=sum(r['cost'] is None for r in all_sales),refunds=sum(r['total'] for r in refunds)),notice='Остатки показаны на текущий момент. Дата фильтрует продажи и расход по Москве. Разница цены и себестоимости не является чистой прибылью; возвраты показаны отдельно. Себестоимость старых продаж готовой продукции без сохранённого снимка не восстанавливается по текущим ценам.')
